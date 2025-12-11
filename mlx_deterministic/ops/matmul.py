@@ -3,6 +3,16 @@ Batch-Invariant Matrix Multiplication for MLX
 
 This module implements matrix multiplication with batch-invariant reduction,
 ensuring deterministic outputs regardless of batch size.
+
+Based on Thinking Machines Labs research:
+https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/
+
+Python path approach: Use fixed tiling over the K (reduction) dimension and
+accumulate partial products in a deterministic order. This prevents MLX from
+choosing batch-dependent split-K heuristics for large reductions.
+
+Metal path (`use_metal_kernel=True`) provides bitwise determinism using custom
+2D output-tiling kernels.
 """
 
 import mlx.core as mx
@@ -12,25 +22,27 @@ from typing import Optional
 def batch_invariant_matmul(
     a: mx.array,
     b: mx.array,
-    tile_size: int = 128,
+    tile_size: int = 64,
+    use_metal_kernel: bool = False,
+    dtype: Optional[mx.Dtype] = None,
 ) -> mx.array:
     """
-    Batch-invariant matrix multiplication.
+    Batch-invariant matrix multiplication using fixed K-dimension tiling.
 
-    Ensures deterministic results by using fixed-size tiles for the reduction
-    dimension (K), regardless of batch size.
-
-    The key insight: Standard matmul computes C[i,j] = sum_k(A[i,k] * B[k,j]).
-    The order of this summation can vary with batch size due to different
-    computation patterns. We enforce a fixed reduction tree by:
-    1. Padding K dimension to multiple of tile_size
-    2. Computing partial products for each tile
-    3. Summing tiles in a fixed order
+    We pad and split the reduction (K) dimension into fixed-size tiles, compute
+    partial products per tile, and sum them in a fixed order. This enforces a
+    deterministic reduction tree regardless of batch size.
 
     Args:
         a: Left matrix of shape [..., M, K] or [M, K]
         b: Right matrix of shape [K, N] or [..., K, N]
-        tile_size: Size of tiles for K dimension. Must be > 0. Default: 128
+        tile_size: Tile size for the K (reduction) dimension. Default: 64
+        use_metal_kernel: If True, use custom Metal kernel for bitwise-identical
+                         determinism. If False (default), use Python tiling which
+                         has ~1e-5 tolerance due to MLX's internal matmul variance.
+        dtype: Optional output dtype (only used with use_metal_kernel=True).
+               If provided, inputs are cast to this dtype. Supports mx.float32
+               and mx.float16. If None (default), uses the input dtype.
 
     Returns:
         Result matrix of shape [..., M, N]
@@ -40,6 +52,10 @@ def batch_invariant_matmul(
         - 3D x 2D: [B, M, K] @ [K, N] -> [B, M, N]  (batched left)
         - 3D x 3D: [B, M, K] @ [B, K, N] -> [B, M, N]  (both batched)
     """
+    # Use Metal kernel for bitwise determinism
+    if use_metal_kernel:
+        from .metal_matmul import deterministic_matmul_metal
+        return deterministic_matmul_metal(a, b, dtype=dtype)
     assert tile_size > 0, "tile_size must be positive"
 
     # Get shapes
@@ -55,10 +71,8 @@ def batch_invariant_matmul(
     assert K_a == K_b, f"Incompatible dimensions: {K_a} != {K_b}"
 
     K = K_a
-    M = a_shape[-2]
-    N = b_shape[-1]
 
-    # Pad K dimension to multiple of tile_size
+    # Pad K dimension to a multiple of tile_size
     K_padded = ((K + tile_size - 1) // tile_size) * tile_size
     pad_size = K_padded - K
 
@@ -78,30 +92,18 @@ def batch_invariant_matmul(
         a_padded = a
         b_padded = b
 
-    # Number of tiles
     num_tiles = K_padded // tile_size
-
-    # Compute partial products for each tile and sum
-    # This ensures fixed reduction order regardless of batch size
     accumulator = None
 
     for tile_idx in range(num_tiles):
-        # Extract tile from a and b
         k_start = tile_idx * tile_size
         k_end = k_start + tile_size
 
-        # Slice tiles: a[..., :, k_start:k_end] @ b[..., k_start:k_end, :]
         a_tile = a_padded[..., :, k_start:k_end]
         b_tile = b_padded[..., k_start:k_end, :]
 
-        # Compute partial product for this tile
         partial_product = mx.matmul(a_tile, b_tile)
-
-        # Accumulate
-        if accumulator is None:
-            accumulator = partial_product
-        else:
-            accumulator = accumulator + partial_product
+        accumulator = partial_product if accumulator is None else accumulator + partial_product
 
     return accumulator
 
@@ -112,7 +114,7 @@ def batch_invariant_addmm(
     b: mx.array,
     alpha: float = 1.0,
     beta: float = 1.0,
-    tile_size: int = 128,
+    tile_size: int = 64,
 ) -> mx.array:
     """
     Batch-invariant addmm: result = beta * bias + alpha * (a @ b)
@@ -123,12 +125,12 @@ def batch_invariant_addmm(
         b: Right matrix of shape [K, N] or [..., K, N]
         alpha: Multiplier for matmul result
         beta: Multiplier for bias
-        tile_size: Size of tiles for K dimension
+        tile_size: Tile size for the K (reduction) dimension
 
     Returns:
         Result matrix of shape [..., M, N]
     """
-    # Compute batch-invariant matmul
+    # Compute batch-invariant matmul with fixed K tiling
     mm_result = batch_invariant_matmul(a, b, tile_size=tile_size)
 
     # Apply alpha and beta scaling and add bias
@@ -142,19 +144,19 @@ class BatchInvariantLinear:
     Batch-invariant linear layer (equivalent to nn.Linear but deterministic).
 
     This implements: y = x @ W^T + b (if bias exists)
-    using batch-invariant matrix multiplication.
+    using batch-invariant matrix multiplication with fixed K tiling.
 
     Args:
         weight: Weight matrix of shape [out_features, in_features]
         bias: Optional bias vector of shape [out_features]
-        tile_size: Size of tiles for batch-invariant matmul
+        tile_size: Tile size for the K (reduction) dimension
     """
 
     def __init__(
         self,
         weight: mx.array,
         bias: Optional[mx.array] = None,
-        tile_size: int = 128
+        tile_size: int = 64
     ):
         self.weight = weight
         self.bias = bias
@@ -170,8 +172,7 @@ class BatchInvariantLinear:
         Returns:
             Output tensor of shape [..., out_features]
         """
-        # Compute x @ W^T using batch-invariant matmul
-        # Need to transpose weight for standard linear layer convention
+        # Compute x @ W^T using batch-invariant matmul with fixed K tiling
         output = batch_invariant_matmul(x, self.weight.T, tile_size=self.tile_size)
 
         # Add bias if present
