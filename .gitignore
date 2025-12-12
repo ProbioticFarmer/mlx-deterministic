@@ -51,3 +51,4 @@ cache/
 
 # Reference implementation (clone)
 batch_invariant_ops/
+.venv/
