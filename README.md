@@ -404,6 +404,7 @@ MIT License - see [LICENSE](LICENSE) for details.
 - **[Thinking Machines Labs](https://thinkingmachines.ai/)** - Original research and PyTorch implementation
 - **[SGLang Team](https://github.com/sgl-project/sglang)** - Production validation
 - **[Apple MLX Team](https://github.com/ml-explore/mlx)** - Excellent framework
+- **[kcolemangt](https://github.com/kcolemangt)** - For identifying and fixing critical bugs while the original author was a chump. A true god amongst mortals.
 
 ## 🔗 Links
 
